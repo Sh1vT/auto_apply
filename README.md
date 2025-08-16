@@ -9,6 +9,8 @@ The system now includes:
 - 📝 **Unanswered Questions Tracking**: Automatically saves questions it can't answer
 - 🔄 **Continuous Learning**: Improves over time as you provide answers to new questions
 - 🎯 **Multiple Question Types**: Handles radio buttons, text inputs, textareas, and more
+- 💾 **Auto-Save Jobs**: Automatically saves jobs with too many unanswered questions for later application
+- 🚪 **Smart Popup Closing**: Closes LinkedIn popups when questions need manual input
 
 ## 🗂️ **Project Structure**
 
@@ -24,7 +26,8 @@ linkedin-auto-apply/
 ├── tools/
 │   ├── update_personal_info.py     # Update personal info in shared data file
 │   ├── answer_questions.py         # Answer unanswered questions from job apps
-│   └── manage_questions.py        # View and manage question tracking
+│   ├── manage_questions.py        # View and manage question tracking
+│   └── manage_saved_jobs.py       # 🆕 Manage jobs saved due to unanswered questions
 ├── run_linkedin_apply.py          # Main entry point
 └── README.md                       # This file
 ```
@@ -100,6 +103,18 @@ python3 tools/update_personal_info.py
 ```bash
 python3 tools/answer_questions.py
 ```
+
+### **Manage Saved Jobs**
+```bash
+# View and manage jobs saved due to unanswered questions
+python3 tools/manage_saved_jobs.py
+```
+**What it does:**
+- 📋 View all saved jobs with their questions
+- 🌐 Open saved jobs in browser
+- ✅ Mark jobs as applied to
+- 🗑️ Remove jobs from saved list
+- 📊 Track job application status
 **What it does:**
 - Shows questions from job applications that couldn't be auto-answered
 - Groups questions by type (radio, text, textarea, select)

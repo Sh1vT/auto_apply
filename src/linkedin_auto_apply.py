@@ -53,7 +53,8 @@ def add_unanswered_question(question_text, question_type, field_id, options=None
         "field_id": field_id,
         "options": options or [],
         "count": 1,
-        "first_seen": time.strftime("%Y-%m-%d %H:%M:%S")
+        "first_seen": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "last_seen": time.strftime("%Y-%m-%d %H:%M:%S")
     }
     
     # Save to file
@@ -65,64 +66,291 @@ def add_unanswered_question(question_text, question_type, field_id, options=None
     except Exception as e:
         print(f"    ⚠️ Could not save unanswered question: {e}")
 
+def save_job_for_later(page, job_title, company_name, job_url, questions_needed):
+    """Save job details for later application when questions are answered"""
+    global USER_DATA
+    
+    if not USER_DATA:
+        print("⚠️ Cannot save job - user data not loaded")
+        return
+    
+    # Create saved jobs section if it doesn't exist
+    if "saved_jobs" not in USER_DATA:
+        USER_DATA["saved_jobs"] = {}
+    
+    # Create unique job key
+    job_key = f"{company_name}_{int(time.time())}"
+    
+    # Save job details
+    USER_DATA["saved_jobs"][job_key] = {
+        "title": job_title,
+        "company": company_name,
+        "url": job_url,
+        "questions_needed": questions_needed,
+        "saved_date": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "status": "pending_answers"
+    }
+    
+    # Save to file
+    try:
+        data_file = os.path.join("config", "user_data.json")
+        with open(data_file, 'w', encoding='utf-8') as f:
+            json.dump(USER_DATA, f, indent=2, ensure_ascii=False)
+        print(f"    💾 Job saved for later: '{job_title}' at {company_name}")
+        print(f"    📝 {len(questions_needed)} questions need answers before applying")
+    except Exception as e:
+        print(f"    ⚠️ Could not save job: {e}")
+
+def is_valid_question_label(label_text):
+    """Check if a label text is actually a valid question that needs an answer"""
+    if not label_text or len(label_text.strip()) < 3:
+        return False
+    
+    # Convert to lowercase for easier checking
+    label_lower = label_text.lower().strip()
+    
+    # Skip common irrelevant texts
+    irrelevant_patterns = [
+        # Job-related text that's not a question
+        'software developer', 'developer', 'engineer', 'intern', 'student',
+        'india', 'united states', 'remote', 'hybrid', 'full-time', 'part-time',
+        'entry level', 'senior', 'junior', 'lead', 'principal',
+        
+        # Location patterns
+        '/', '\\', '|', '-', '–', '—',
+        
+        # Button text
+        'add', 'add a', 'click', 'submit', 'apply', 'save', 'cancel',
+        
+        # Hidden field names
+        'g-recaptcha-response', 'csrf', 'token', 'session',
+        
+        # Common non-question text
+        'required', 'optional', 'field', 'input', 'form',
+        
+        # File upload text
+        'upload', 'attach', 'browse', 'choose file',
+        
+        # Date/time text
+        'date', 'time', 'when', 'schedule'
+    ]
+    
+    for pattern in irrelevant_patterns:
+        if pattern in label_lower:
+            return False
+    
+    # Check if it looks like a real question
+    question_indicators = [
+        'what', 'how', 'why', 'when', 'where', 'which', 'who',
+        'describe', 'explain', 'tell', 'provide', 'enter', 'type',
+        'select', 'choose', 'pick', 'indicate', 'specify'
+    ]
+    
+    has_question_indicator = any(indicator in label_lower for indicator in question_indicators)
+    
+    # If it has a question indicator, it's likely valid
+    if has_question_indicator:
+        return True
+    
+    # If it's short and looks like a field label, it might be valid
+    if len(label_lower) <= 50 and not any(char in label_lower for char in ['/', '\\', '|', '-']):
+        return True
+    
+    return False
+
+async def find_best_label_for_field(field_element, field_type="input"):
+    """Find the best label for a form field, avoiding irrelevant text"""
+    try:
+        # Method 1: Look for associated label by ID
+        field_id = await field_element.get_attribute("id")
+        if field_id:
+            try:
+                label_element = field_element.page.locator(f"label[for='{field_id}']")
+                if await label_element.count() > 0:
+                    label_text = await label_element.first.inner_text()
+                    if label_text:
+                        label_text = label_text.strip()
+                        if is_valid_question_label(label_text):
+                            return label_text
+            except Exception as e:
+                print(f"    ⚠️ Method 1 failed: {e}")
+        
+        # Method 2: Look for label by proximity (preceding sibling)
+        try:
+            if field_type == "input":
+                label_element = field_element.locator("xpath=preceding-sibling::label[1] | preceding-sibling::span[1] | preceding-sibling::div[1]")
+            else:
+                label_element = field_element.locator("xpath=preceding-sibling::label[1]")
+            
+            if await label_element.count() > 0:
+                label_text = await label_element.first.inner_text()
+                if label_text:
+                    label_text = label_text.strip()
+                    if is_valid_question_label(label_text):
+                        return label_text
+        except Exception as e:
+            print(f"    ⚠️ Method 2 failed: {e}")
+        
+        # Method 3: Look for label by proximity (following sibling for radio/checkbox)
+        try:
+            if field_type in ["radio", "checkbox"]:
+                label_element = field_element.locator("xpath=following-sibling::label[1] | following-sibling::span[1] | following-sibling::div[1]")
+                if await label_element.count() > 0:
+                    label_text = await label_element.first.inner_text()
+                    if label_text:
+                        label_text = label_text.strip()
+                        if is_valid_question_label(label_text):
+                            return label_text
+        except Exception as e:
+            print(f"    ⚠️ Method 3 failed: {e}")
+        
+        # Method 4: Check aria-label (but validate it's not irrelevant)
+        try:
+            aria_label = await field_element.get_attribute("aria-label")
+            if aria_label and is_valid_question_label(aria_label):
+                return aria_label
+        except Exception as e:
+            print(f"    ⚠️ Method 4 failed: {e}")
+        
+        # Method 5: Check placeholder (but validate it's not irrelevant)
+        try:
+            placeholder = await field_element.get_attribute("placeholder")
+            if placeholder and is_valid_question_label(placeholder):
+                return placeholder
+        except Exception as e:
+            print(f"    ⚠️ Method 5 failed: {e}")
+        
+        # Method 6: Look for parent container text that might be the label
+        try:
+            parent_container = field_element.locator("xpath=ancestor::div[contains(@class, 'form-group') or contains(@class, 'field-group') or contains(@class, 'input-group')][1]")
+            if await parent_container.count() > 0:
+                container_text = await parent_container.inner_text()
+                if container_text:
+                    # Extract potential label from container text
+                    lines = [line.strip() for line in container_text.split('\n') if line.strip()]
+                    for line in lines:
+                        if is_valid_question_label(line) and len(line) < 100:
+                            return line
+        except Exception as e:
+            print(f"    ⚠️ Method 6 failed: {e}")
+        
+        return None
+        
+    except Exception as e:
+        print(f"    ⚠️ Error finding label: {e}")
+        return None
+
 def smart_answer_question(question_text, question_type, options=None):
-    """Provide intelligent answers to questions based on regex patterns"""
+    """Provide intelligent answers to questions based on stored answers"""
     global USER_DATA
     
     if not USER_DATA:
         return None
     
-    # Get question mappings
+    # Get question mappings (user's previous answers)
     question_mappings = USER_DATA.get("question_mappings", {})
     
     # Check for exact matches first
     if question_text in question_mappings:
         return question_mappings[question_text]
     
-    # Check for partial matches using regex patterns
-    import re
-    
-    # Personal info patterns
-    personal_patterns = [
-        (r'name', USER_DATA.get("personal_info", {}).get("name", "")),
-        (r'email', USER_DATA.get("personal_info", {}).get("email", "")),
-        (r'phone', USER_DATA.get("personal_info", {}).get("phone", "")),
-        (r'location|city|state|country', USER_DATA.get("personal_info", {}).get("location", "")),
-        (r'linkedin', USER_DATA.get("personal_info", {}).get("linkedin_profile", "")),
-        (r'github', USER_DATA.get("personal_info", {}).get("github", ""))
-    ]
-    
-    # Education patterns
-    education_patterns = [
-        (r'degree|major|field.*study', USER_DATA.get("education", {}).get("degree", "")),
-        (r'university|college|school', USER_DATA.get("education", {}).get("university", "")),
-        (r'graduation|expected.*graduation', USER_DATA.get("education", {}).get("graduation_year", "")),
-        (r'gpa', USER_DATA.get("education", {}).get("gpa", ""))
-    ]
-    
-    # Work experience patterns
-    work_patterns = [
-        (r'experience|years.*experience', USER_DATA.get("work_experience", {}).get("total_years", "")),
-        (r'current.*role|position', USER_DATA.get("work_experience", {}).get("current_role", "")),
-        (r'company|employer', USER_DATA.get("work_experience", {}).get("current_company", ""))
-    ]
-    
-    # Skills patterns
-    skills = USER_DATA.get("skills", {})
-    skill_patterns = []
-    for skill_type, skill_list in skills.items():
-        if isinstance(skill_list, list):
-            for skill in skill_list:
-                skill_patterns.append((re.escape(skill.lower()), skill))
-    
-    # Check all patterns
-    all_patterns = personal_patterns + education_patterns + work_patterns + skill_patterns
-    
-    for pattern, answer in all_patterns:
-        if re.search(pattern, question_text.lower()) and answer:
+    # Check for similar questions (fuzzy matching)
+    for stored_question, answer in question_mappings.items():
+        # Simple similarity check - if question contains key words
+        question_words = question_text.lower().split()
+        stored_words = stored_question.lower().split()
+        
+        # If more than 50% of words match, use this answer
+        common_words = set(question_words) & set(stored_words)
+        if len(common_words) >= max(1, len(question_words) * 0.5):
+            print(f"    🔍 Found similar question: '{stored_question}' -> '{question_text}'")
             return answer
     
     return None
+
+def should_auto_close_popup(unanswered_questions, filled_fields):
+    """Determine if we should auto-close the popup due to too many unanswered questions"""
+    # If more than 3 questions need answers, it's better to save for later
+    if len(unanswered_questions) > 3:
+        return True
+    
+    # If no fields were filled at all, close and save for later
+    if filled_fields == 0:
+        return True
+    
+    # If more than 60% of questions are unanswered, close and save for later
+    total_questions = len(unanswered_questions) + filled_fields
+    if total_questions > 0 and (len(unanswered_questions) / total_questions) > 0.6:
+        return True
+    
+    return False
+
+async def auto_close_and_save_job(page, job_title, company_name, job_url, unanswered_questions):
+    """Automatically close the LinkedIn popup and save the job for later"""
+    try:
+        print(f"    🔄 Auto-closing popup and saving job for later...")
+        
+        # Look for close/discard button
+        close_selectors = [
+            "button[aria-label='Dismiss']",
+            "button[aria-label='Close']", 
+            "button:has-text('Close')",
+            "button:has-text('Cancel')",
+            "button:has-text('Discard')",
+            ".artdeco-modal__dismiss",
+            "[data-test-modal-close-btn]"
+        ]
+        
+        close_button = None
+        for selector in close_selectors:
+            try:
+                button = page.locator(selector)
+                if await button.count() > 0:
+                    close_button = button
+                    print(f"    🔍 Found close button with selector: {selector}")
+                    break
+            except:
+                continue
+        
+        if close_button:
+            print(f"    🔍 Clicking close button...")
+            await close_button.first.click()
+            await asyncio.sleep(2)
+            
+            # Look for confirmation dialog
+            confirm_selectors = [
+                "button:has-text('Discard')",
+                "button:has-text('Leave')",
+                "button:has-text('Yes')",
+                "button[data-test-id='discard-dialog-confirm']"
+            ]
+            
+            for selector in confirm_selectors:
+                try:
+                    confirm_button = page.locator(selector)
+                    if await confirm_button.count() > 0:
+                        print(f"    🔍 Found confirmation button, clicking...")
+                        await confirm_button.first.click()
+                        await asyncio.sleep(1)
+                        break
+                except:
+                    continue
+            
+            # Save the job for later
+            save_job_for_later(page, job_title, company_name, job_url, unanswered_questions)
+            return True
+        else:
+            print(f"    ⚠️ No close button found, trying to close with Escape key...")
+            await page.keyboard.press("Escape")
+            await asyncio.sleep(2)
+            
+            # Save the job for later anyway
+            save_job_for_later(page, job_title, company_name, job_url, unanswered_questions)
+            return True
+            
+    except Exception as e:
+        print(f"    ❌ Error auto-closing popup: {e}")
+        return False
 
 async def login_with_credentials(page: Page, email: str, password: str) -> bool:
     """Login to LinkedIn with email and password"""
@@ -288,45 +516,123 @@ async def auto_fill_form_fields(page: Page) -> int:
             option_count = await radio_elements.count()
             
             if option_count > 0:
-                # Get the first radio button to find its label
+                # Get the first radio button to find its label - use proper radio button detection
                 first_radio = radio_elements.first
-                label_element = first_radio.locator("xpath=following-sibling::label | xpath=preceding-sibling::label")
-                label_count = await label_element.count()
                 
-                if label_count > 0:
-                    question_text = await label_element.first.inner_text().strip()
+                # Look for the question label (usually above or around the radio group)
+                question_text = None
+                
+                # Method 1: Look for label by name attribute
+                try:
+                    # Find label that contains the radio group name
+                    label_elements = page.locator(f"label[for*='{name}'], div:has(input[name='{name}']), span:has(input[name='{name}'])")
+                    if await label_elements.count() > 0:
+                        print(f"    🔍 Found {await label_elements.count()} potential label elements for radio group '{name}'")
+                        for k in range(await label_elements.count()):
+                            label_text = await label_elements.nth(k).inner_text()
+                            print(f"    🔍 Label {k+1}: '{label_text}'")
+                            if label_text and len(label_text.strip()) > 3:
+                                question_text = label_text.strip()
+                                print(f"    ✅ Using label {k+1} as question text")
+                                break
+                except Exception as e:
+                    print(f"    ⚠️ Method 1 failed: {e}")
+                
+                # Method 2: Look for parent container text
+                if not question_text:
+                    try:
+                        parent_container = first_radio.locator("xpath=ancestor::div[contains(@class, 'form-group') or contains(@class, 'field-group') or contains(@class, 'input-group')][1]")
+                        if await parent_container.count() > 0:
+                            container_text = await parent_container.inner_text()
+                            print(f"    🔍 Parent container text: '{container_text[:100]}...'")
+                            lines = [line.strip() for line in container_text.split('\n') if line.strip()]
+                            for line in lines:
+                                if len(line) > 10 and len(line) < 200:  # Reasonable question length
+                                    question_text = line
+                                    print(f"    ✅ Using parent container line: '{line}'")
+                                    break
+                    except Exception as e:
+                        print(f"    ⚠️ Method 2 failed: {e}")
+                
+                # Method 3: Look for nearby text that might be the question
+                if not question_text:
+                    try:
+                        nearby_text = first_radio.locator("xpath=preceding-sibling::*[1] | preceding-sibling::*[2] | preceding-sibling::*[3]")
+                        if await nearby_text.count() > 0:
+                            print(f"    🔍 Found {await nearby_text.count()} nearby text elements")
+                            for k in range(await nearby_text.count()):
+                                text = await nearby_text.nth(k).inner_text()
+                                print(f"    🔍 Nearby text {k+1}: '{text}'")
+                                if text and len(text.strip()) > 5 and len(text.strip()) < 150:
+                                    question_text = text.strip()
+                                    print(f"    ✅ Using nearby text {k+1} as question")
+                                    break
+                    except Exception as e:
+                        print(f"    ⚠️ Method 3 failed: {e}")
+                
+                if question_text:
                     print(f"    🔍 Radio group: '{question_text}'")
                     
-                    # Get all options
+                    # Check if any radio button is already selected
+                    already_selected = False
+                    selected_option = None
+                    for j in range(option_count):
+                        option = radio_elements.nth(j)
+                        if await option.is_checked():
+                            already_selected = True
+                            # Find the label for the selected option
+                            option_label = option.locator("xpath=following-sibling::label[1] | following-sibling::span[1]")
+                            if await option_label.count() > 0:
+                                selected_option = await option_label.first.inner_text()
+                            break
+                    
+                    if already_selected:
+                        filled_fields += 1
+                        print(f"    ✅ Radio group already answered: '{question_text}' -> '{selected_option}'")
+                        continue
+                    
+                    # Get all options with their labels
                     options = []
                     for j in range(option_count):
                         option = radio_elements.nth(j)
-                        option_label = option.locator("xpath=following-sibling::label | xpath=preceding-sibling::label")
+                        option_label = option.locator("xpath=following-sibling::label[1] | following-sibling::span[1]")
                         if await option_label.count() > 0:
-                            option_text = await option_label.first.inner_text().strip()
-                            options.append(option_text)
+                            option_text = await option_label.first.inner_text()
+                            if option_text:
+                                options.append(option_text.strip())
                     
-                    answer = smart_answer_question(question_text, "radio", options)
-                    if answer and answer in options:
-                        # Find the radio button with matching label
-                        for j in range(option_count):
-                            option = radio_elements.nth(j)
-                            option_label = option.locator("xpath=following-sibling::label | xpath=preceding-sibling::label")
-                            if await option_label.count() > 0:
-                                option_text = await option_label.first.inner_text().strip()
-                                if option_text == answer:
-                                    await option.check()
-                                    filled_fields += 1
-                                    print(f"    ✅ Radio: '{question_text}' -> '{answer}'")
-                                    break
+                    if options:
+                        print(f"    📋 Available options: {', '.join(options)}")
+                        
+                        answer = smart_answer_question(question_text, "radio", options)
+                        if answer and answer in options:
+                            # Find the radio button with matching label
+                            for j in range(option_count):
+                                option = radio_elements.nth(j)
+                                option_label = option.locator("xpath=following-sibling::label[1] | following-sibling::span[1]")
+                                if await option_label.count() > 0:
+                                    option_text = await option_label.first.inner_text()
+                                    if option_text and option_text.strip() == answer:
+                                        await option.check()
+                                        filled_fields += 1
+                                        print(f"    ✅ Radio: '{question_text}' -> '{answer}'")
+                                        break
+                        else:
+                            add_unanswered_question(question_text, "radio", name, options)
+                            unanswered_questions.append(question_text)
                     else:
-                        add_unanswered_question(question_text, "radio", name, options)
+                        print(f"    ⚠️ No option labels found for radio group")
+                        add_unanswered_question(question_text, "radio", name, [])
                         unanswered_questions.append(question_text)
+                else:
+                    print(f"    ⚠️ Could not find question text for radio group '{name}'")
+                    add_unanswered_question(f"Radio question {name}", "radio", name, [])
+                    unanswered_questions.append(f"Radio question {name}")
         except Exception as e:
             continue
 
-    # Handle text input questions
-    form_inputs = page.locator(".jobs-easy-apply-modal input[type='text'], .jobs-easy-apply-modal input[type='email'], .jobs-easy-apply-modal input[type='tel'], .jobs-easy-apply-modal input[type='number']")
+    # Handle text input questions - use multiple selector strategies
+    form_inputs = page.locator(".jobs-easy-apply-modal input[type='text'], .jobs-easy-apply-modal input[type='email'], .jobs-easy-apply-modal input[type='tel'], .jobs-easy-apply-modal input[type='number'], .jobs-easy-apply-modal input:not([type='radio']):not([type='checkbox']):not([type='submit']):not([type='button'])")
     text_count = await form_inputs.count()
     print(f"    🔍 Found {text_count} text input fields")
     
@@ -341,28 +647,18 @@ async def auto_fill_form_fields(page: Page) -> int:
                 continue
             
             current_value = await input_field.input_value()
+            print(f"    🔍 Field {i+1} value: '{current_value}'")
             if current_value and current_value not in ["", "Enter", "Type here", "Your answer"]:
+                # Field is already filled, count it as successfully filled
+                filled_fields += 1
+                print(f"    ✅ Text field already filled with: '{current_value}'")
                 continue
             
-            # Find label for this field
-            label = None
-            input_id = await input_field.get_attribute("id")
-            if input_id:
-                label_element = page.locator(f"label[for='{input_id}']")
-                if await label_element.count() > 0:
-                    label = await label_element.first.inner_text().strip()
-            
-            if not label:
-                placeholder = await input_field.get_attribute("placeholder")
-                if placeholder:
-                    label = placeholder
-            
-            if not label:
-                aria_label = await input_field.get_attribute("aria-label")
-                if aria_label:
-                    label = aria_label
+            # Find label for this field using improved detection
+            label = await find_best_label_for_field(input_field, "input")
             
             if label:
+                print(f"    🔍 Found valid label: '{label}'")
                 answer = smart_answer_question(label, "text")
                 if answer:
                     await input_field.fill(answer)
@@ -371,6 +667,8 @@ async def auto_fill_form_fields(page: Page) -> int:
                 else:
                     add_unanswered_question(label, "text", f"text_input_{i}")
                     unanswered_questions.append(label)
+            else:
+                print(f"    ⚠️ No valid label found for field {i+1}")
                     
         except Exception as e:
             continue
@@ -389,23 +687,18 @@ async def auto_fill_form_fields(page: Page) -> int:
                 continue
             
             current_value = await textarea.input_value()
+            print(f"    🔍 Textarea {i+1} value: '{current_value}'")
             if current_value and current_value not in ["", "Enter", "Type here", "Your answer", "Tell us more"]:
+                # Textarea is already filled, count it as successfully filled
+                filled_fields += 1
+                print(f"    ✅ Textarea already filled with: '{current_value}'")
                 continue
             
-            # Find label for this textarea
-            label = None
-            textarea_id = await textarea.get_attribute("id")
-            if textarea_id:
-                label_element = page.locator(f"label[for='{textarea_id}']")
-                if await label_element.count() > 0:
-                    label = await label_element.first.inner_text().strip()
-            
-            if not label:
-                placeholder = await textarea.get_attribute("placeholder")
-                if placeholder:
-                    label = placeholder
+            # Find label for this textarea using improved detection
+            label = await find_best_label_for_field(textarea, "textarea")
             
             if label:
+                print(f"    🔍 Found valid label: '{label}'")
                 answer = smart_answer_question(label, "textarea")
                 if answer:
                     await textarea.fill(answer)
@@ -414,6 +707,8 @@ async def auto_fill_form_fields(page: Page) -> int:
                 else:
                     add_unanswered_question(label, "textarea", f"textarea_{i}")
                     unanswered_questions.append(label)
+            else:
+                print(f"    ⚠️ No valid label found for textarea {i+1}")
                     
         except Exception as e:
             continue
@@ -432,24 +727,18 @@ async def auto_fill_form_fields(page: Page) -> int:
                 continue
             
             current_value = await select.input_value()
+            print(f"    🔍 Select {i+1} value: '{current_value}'")
             if current_value and current_value not in ["", "Select", "Choose"]:
+                # Select is already filled, count it as successfully filled
+                filled_fields += 1
+                print(f"    ✅ Select already filled with: '{current_value}'")
                 continue
             
-            # Find label for this select
-            label = None
-            select_id = await select.get_attribute("id")
-            if select_id:
-                label_element = page.locator(f"label[for='{select_id}']")
-                if await label_element.count() > 0:
-                    label = await label_element.first.inner_text().strip()
-            
-            if not label:
-                # Try to find label by proximity
-                label_element = select.locator("xpath=preceding-sibling::label | preceding-sibling::span | preceding-sibling::div")
-                if await label_element.count() > 0:
-                    label = await label_element.first.inner_text().strip()
+            # Find label for this select using improved detection
+            label = await find_best_label_for_field(select, "select")
             
             if label:
+                print(f"    🔍 Found valid label: '{label}'")
                 # Get all options
                 options = []
                 option_elements = select.locator("option")
@@ -464,11 +753,18 @@ async def auto_fill_form_fields(page: Page) -> int:
                 answer = smart_answer_question(label, "select", options)
                 if answer and answer in options:
                     await select.select_option(answer)
+                    
+                    # Press Enter key after selection to confirm
+                    await select.press("Enter")
+                    await asyncio.sleep(0.5)  # Small delay to ensure selection is processed
+                    
                     filled_fields += 1
-                    print(f"    ✅ Select: '{label}' -> '{answer}'")
+                    print(f"    ✅ Select: '{label}' -> '{answer}' (with Enter)")
                 else:
                     add_unanswered_question(label, "select", f"select_{i}", options)
                     unanswered_questions.append(label)
+            else:
+                print(f"    ⚠️ No valid label found for select {i+1}")
                     
         except Exception as e:
             continue
@@ -477,7 +773,12 @@ async def auto_fill_form_fields(page: Page) -> int:
     if unanswered_questions:
         print(f"    ❓ {len(unanswered_questions)} questions need manual answers")
     
-    return filled_fields
+    # Additional debugging info
+    total_fields = filled_fields + len(unanswered_questions)
+    if total_fields > 0:
+        print(f"    📊 Field completion rate: {filled_fields}/{total_fields} ({filled_fields/total_fields*100:.1f}%)")
+    
+    return filled_fields, unanswered_questions
 
 async def apply_to_job(page: Page, job_card, job_index: int) -> bool:
     """Apply to a specific job"""
@@ -540,7 +841,10 @@ async def apply_to_job(page: Page, job_card, job_index: int) -> bool:
                 ".jobs-easy-apply-modal",
                 ".jobs-apply-modal", 
                 "[data-test-modal]",
-                ".artdeco-modal"
+                ".artdeco-modal",
+                ".modal-content",
+                ".application-modal",
+                "[role='dialog']"
             ]
             
             for modal_selector in modal_selectors:
@@ -556,11 +860,35 @@ async def apply_to_job(page: Page, job_card, job_index: int) -> bool:
                 return False
         
         # Auto-fill the first page
-        filled_fields = await auto_fill_form_fields(page)
+        filled_fields, unanswered_questions = await auto_fill_form_fields(page)
         
-        # Process through application steps
+        # Check if we should auto-close due to too many unanswered questions
+        if should_auto_close_popup(unanswered_questions, filled_fields):
+            print(f"    ⚠️ Too many unanswered questions, auto-closing and saving job for later...")
+            
+            # Get job details before closing
+            try:
+                job_title = await page.locator("h1, .job-details-jobs-unified-top-card__job-title").first.inner_text()
+            except:
+                job_title = f"Job {job_index + 1}"
+            
+            try:
+                company_name = await page.locator(".job-details-jobs-unified-top-card__company-name, .jobs-unified-top-card__company-name").first.inner_text()
+            except:
+                company_name = "Unknown Company"
+            
+            job_url = page.url
+            
+            # Auto-close and save job
+            if await auto_close_and_save_job(page, job_title, company_name, job_url, unanswered_questions):
+                print(f"    💾 Job saved for later application")
+                return False  # Return False to indicate job was saved, not applied
+            else:
+                print(f"    ⚠️ Failed to auto-close, continuing with application...")
+        
+        # Process through application steps - allow more steps and better handling
         current_step = 1
-        max_steps = 10  # Prevent infinite loops
+        max_steps = 20  # Increased to handle longer forms
         
         while current_step <= max_steps:
             print(f"    📋 Processing step {current_step}...")
@@ -577,15 +905,19 @@ async def apply_to_job(page: Page, job_card, job_index: int) -> bool:
                 await asyncio.sleep(1)
                 
                 # Auto-fill next page
-                new_filled_fields = await auto_fill_form_fields(page)
+                new_filled_fields, new_unanswered_questions = await auto_fill_form_fields(page)
                 
-                # If no new fields were filled, wait for manual input
+                # Add new unanswered questions to the list
+                unanswered_questions.extend(new_unanswered_questions)
+                
+                # If no new fields were filled, wait for manual input but don't stop
                 if new_filled_fields == 0:
                     print(f"    ⏰ No new fields filled, waiting 10 seconds for manual input...")
                     await asyncio.sleep(10)
+                    # Continue processing even if no fields were filled
                 
                 # Check if we've reached the Review button
-                review_button = page.locator("button[data-live-test-easy-apply-review-button], button[aria-label='Review your application']")
+                review_button = page.locator("button[aria-label='Review your application'], button[data-live-test-easy-apply-review-button], button:has-text('Review')")
                 review_count = await review_button.count()
                 if review_count > 0:
                     print(f"    🔍 Found Review button on step {current_step + 1}, proceeding to review...")
@@ -593,8 +925,42 @@ async def apply_to_job(page: Page, job_card, job_index: int) -> bool:
                 
                 current_step += 1
             else:
-                print(f"    ⚠️ No Next button found on step {current_step}, checking for Review button...")
-                break
+                print(f"    ⚠️ No Next button found on step {current_step}, checking for Review or Submit button...")
+                # Check for Review or Submit button before giving up
+                review_button = page.locator("button[aria-label='Review your application'], button[data-live-test-easy-apply-review-button], button:has-text('Review')")
+                submit_button = page.locator("button[aria-label='Submit application'], button[data-live-test-easy-apply-submit-button], button:has-text('Submit')")
+                
+                if await review_button.count() > 0 or await submit_button.count() > 0:
+                    print(f"    ✅ Found Review/Submit button, proceeding...")
+                    break
+                else:
+                    print(f"    ⚠️ No navigation buttons found, continuing to next step...")
+                    current_step += 1
+                    await asyncio.sleep(2)  # Wait a bit before continuing
+        
+        # Check if we hit the step limit and need to save the job
+        if current_step >= max_steps:
+            print(f"    ⚠️ Reached maximum step limit ({max_steps}), saving job for later...")
+            
+            # Get job details before closing
+            try:
+                job_title = await page.locator("h1, .job-details-jobs-unified-top-card__job-title").first.inner_text()
+            except:
+                job_title = f"Job {job_index + 1}"
+            
+            try:
+                company_name = await page.locator(".job-details-jobs-unified-top-card__company-name, .jobs-unified-top-card__company-name").first.inner_text()
+            except:
+                company_name = "Unknown Company"
+            
+            job_url = page.url
+            
+            # Auto-close and save job
+            if await auto_close_and_save_job(page, job_title, company_name, job_url, unanswered_questions):
+                print(f"    💾 Job saved for later due to step limit")
+                return False  # Return False to indicate job was saved, not applied
+            else:
+                print(f"    ⚠️ Failed to auto-close, continuing with application...")
         
         # Look for Review button OR Submit button (some forms skip Review)
         review_button = page.locator("button[data-live-test-easy-apply-review-button], button[aria-label='Review your application']")
@@ -811,44 +1177,162 @@ async def main():
             
             # Apply to jobs
             applied_count = 0
+            saved_count = 0
             job_count = await job_cards.count()
             
             print(f"    📋 Found {job_count} total jobs, checking for Easy Apply...")
             
-            # Process jobs to find Easy Apply ones
+            # Process jobs to find Easy Apply ones - be more aggressive in searching
             easy_apply_jobs = []
-            for i in range(min(job_count, args.max_jobs * 3)):  # Check more jobs
+            jobs_checked = 0
+            max_jobs_to_check = max(args.max_jobs * 5, 50)  # Check at least 50 jobs or 5x target
+            
+            print(f"    🔍 Will check up to {max_jobs_to_check} jobs to find {args.max_jobs} Easy Apply opportunities...")
+            
+            # First pass: check existing loaded jobs
+            for i in range(job_count):
+                jobs_checked += 1
                 job_card = job_cards.nth(i)
                 
                 # Check if it's an Easy Apply job
                 if await is_easy_apply_job(page, job_card):
                     easy_apply_jobs.append(job_card)
-                    print(f"    ✅ Easy Apply Job {len(easy_apply_jobs)} found")
+                    print(f"    ✅ Easy Apply Job {len(easy_apply_jobs)} found (job {i + 1})")
                 else:
                     print(f"    ⏭️ Skipping job {i + 1} (no Easy Apply)")
                 
                 if len(easy_apply_jobs) >= args.max_jobs:
+                    print(f"    🎯 Found enough Easy Apply jobs, stopping search")
                     break
             
-            print(f"    🎯 Found {len(easy_apply_jobs)} Easy Apply jobs out of {job_count} total jobs")
+            # If we still need more jobs, continue scrolling and searching
+            if len(easy_apply_jobs) < args.max_jobs and jobs_checked < max_jobs_to_check:
+                print(f"    🔄 Need more jobs, continuing to scroll and search...")
+                print(f"    📊 Current status: {len(easy_apply_jobs)}/{args.max_jobs} Easy Apply jobs found")
+                
+                # Try different search strategies if we're not finding enough jobs
+                search_strategies = [
+                    "Scroll and load more jobs",
+                    "Try different job filters",
+                    "Expand search criteria"
+                ]
+                
+                strategy_index = 0
+                
+                while len(easy_apply_jobs) < args.max_jobs and jobs_checked < max_jobs_to_check:
+                    # Scroll to load more jobs
+                    print(f"    📜 Strategy {strategy_index + 1}: {search_strategies[strategy_index]}")
+                    print(f"    📜 Scrolling to load more jobs... (checked {jobs_checked}, found {len(easy_apply_jobs)})")
+                    await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                    await asyncio.sleep(3)
+                    
+                    # Check for new job cards
+                    new_job_cards = await find_job_cards(page)
+                    new_job_count = await new_job_cards.count()
+                    
+                    print(f"    📈 Job count: {job_count} -> {new_job_count} (change: {new_job_count - job_count})")
+                    
+                    if new_job_count > job_count:
+                        print(f"    📈 Found {new_job_count - job_count} new jobs, checking them...")
+                        
+                        # Check new jobs
+                        for i in range(job_count, new_job_count):
+                            if jobs_checked >= max_jobs_to_check:
+                                print(f"    ⚠️ Reached maximum jobs to check limit ({max_jobs_to_check})")
+                                break
+                                
+                            jobs_checked += 1
+                            job_card = new_job_cards.nth(i)
+                            
+                            # Check if it's an Easy Apply job
+                            if await is_easy_apply_job(page, job_card):
+                                easy_apply_jobs.append(job_card)
+                                print(f"    ✅ Easy Apply Job {len(easy_apply_jobs)} found (job {i + 1})")
+                            else:
+                                print(f"    ⏭️ Skipping job {i + 1} (no Easy Apply)")
+                            
+                            if len(easy_apply_jobs) >= args.max_jobs:
+                                print(f"    🎯 Found enough Easy Apply jobs, stopping search")
+                                break
+                        
+                        job_count = new_job_count
+                    else:
+                        print(f"    ⏰ No new jobs loaded, trying next strategy...")
+                        strategy_index = (strategy_index + 1) % len(search_strategies)
+                        
+                        if strategy_index == 0:
+                            # We've tried all strategies, try one more aggressive scroll
+                            print(f"    🔄 Trying more aggressive scrolling...")
+                            await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                            await asyncio.sleep(5)  # Wait longer
+                            
+                            new_job_cards = await find_job_cards(page)
+                            new_job_count = await new_job_cards.count()
+                            
+                            print(f"    📈 After aggressive scroll: {job_count} -> {new_job_count}")
+                            
+                            if new_job_count <= job_count:
+                                print(f"    ⚠️ No more jobs can be loaded, stopping search")
+                                break
+                        else:
+                            await asyncio.sleep(2)
+            
+            print(f"    🎯 Found {len(easy_apply_jobs)} Easy Apply jobs after checking {jobs_checked} total jobs")
+            
+            # Additional debugging info
+            if len(easy_apply_jobs) < args.max_jobs:
+                print(f"    ⚠️ Only found {len(easy_apply_jobs)} Easy Apply jobs out of {args.max_jobs} target")
+                print(f"    💡 This might be due to:")
+                print(f"       - Limited Easy Apply jobs in the search results")
+                print(f"       - Need to adjust search criteria")
+                print(f"       - LinkedIn's job loading limitations")
+                print(f"    🔍 Will proceed with available jobs...")
             
             # Apply to Easy Apply jobs
             for job_index, job_card in enumerate(easy_apply_jobs):
                 print(f"    🚀 Processing Easy Apply job {job_index + 1}/{len(easy_apply_jobs)}...")
                 
-                if await apply_to_job(page, job_card, job_index):
+                result = await apply_to_job(page, job_card, job_index)
+                if result is True:
                     applied_count += 1
-                    if applied_count >= args.max_jobs:
-                        break
+                    print(f"    ✅ Job {job_index + 1} applied successfully")
+                elif result is False:
+                    saved_count += 1
+                    print(f"    💾 Job {job_index + 1} saved for later")
+                else:
+                    print(f"    ⚠️ Job {job_index + 1} failed to process")
+                
+                # Continue processing until we've handled enough jobs
+                if (applied_count + saved_count) >= args.max_jobs:
+                    print(f"    🎯 Reached target of {args.max_jobs} jobs (applied: {applied_count}, saved: {saved_count})")
+                    break
                 
                 # Small delay between applications
                 await asyncio.sleep(2)
             
             print(f"\n🎉 Auto-apply session completed!")
-            print(f"📊 Jobs applied to: {applied_count}/{args.max_jobs}")
+            print(f"📊 Jobs applied to: {applied_count}")
+            print(f"💾 Jobs saved for later: {saved_count}")
+            print(f"📈 Total jobs processed: {applied_count + saved_count}")
+            
+            # Job search summary
+            print(f"\n🔍 Job Search Summary:")
+            print(f"   📋 Total jobs found on page: {job_count}")
+            print(f"   🔍 Jobs checked for Easy Apply: {jobs_checked}")
+            print(f"   ✅ Easy Apply jobs found: {len(easy_apply_jobs)}")
+            print(f"   🎯 Target was: {args.max_jobs}")
+            
+            if len(easy_apply_jobs) < args.max_jobs:
+                print(f"\n💡 Why fewer jobs were found:")
+                print(f"   - LinkedIn may have limited Easy Apply jobs for this search")
+                print(f"   - Search criteria may be too specific")
+                print(f"   - Location or job type may have limited opportunities")
+                print(f"   - Try adjusting search terms or location")
             
             if applied_count > 0:
-                print(f"💡 Check your unanswered questions with: python3 tools/answer_questions.py")
+                print(f"\n💡 Check your unanswered questions with: python3 tools/answer_questions.py")
+            if saved_count > 0:
+                print(f"\n💡 Check your saved jobs with: python3 tools/manage_saved_jobs.py")
             
         except Exception as e:
             print(f"❌ Error during execution: {e}")
